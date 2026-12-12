@@ -1,7 +1,7 @@
 #ifndef PICO_STD_DRIVER_H
 #define PICO_STD_DRIVER_H
 
-#include "include/kernek_types.h"
+#include "kernek_types.h"
 
 #define GPIO_IN (*(volatile kernek_int32 *)0xD0000004)
 
