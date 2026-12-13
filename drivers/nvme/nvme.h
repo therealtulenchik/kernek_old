@@ -1,109 +1,101 @@
-// WRITTEN BY AI!!!
+// nvme.h - Okunek NVMe driver: public API and device context.
+//
+// Freestanding, polled, single-namespace, zero dynamic allocation.
+//
+// File map:
+//   nvme_regs.h      hardware registers / opcodes / packed structures
+//   nvme_err.h       return codes
+//   nvme_queue.*     SQ/CQ pair: submit + poll, phase tag, doorbells
+//   nvme_admin.*     admin commands: Identify, Set Features, Create IO queues
+//   nvme_ctrl.c      reset/enable sequence, nvme_init(), nvme_shutdown()
+//   nvme_io.c        block read/write (PRP1/PRP2/PRP list), flush, 512B API
 
 #ifndef NVME_H
 #define NVME_H
 
 #include <kernek_types.h>
+#include "nvme_regs.h"
+#include "nvme_err.h"
+#include "nvme_queue.h"
 
-#define NVME_PAGE_SIZE         4096
-#define NVME_SECTOR_SIZE       512
-#define NVME_QUEUE_DEPTH       16
+// Queue depth used for the admin queue and the single I/O queue pair.
+// Must fit in one page of SQ memory (page / 64 B = 64 entries).
+#define NVME_QUEUE_DEPTH     16U
 
-// Controller Configuration (CC) register bits
-#define NVME_CC_EN             (1U << 0)
-#define NVME_CC_CSS_NVM        (0U << 4)
-#define NVME_CC_MPS_4K         (0U << 7)  // 2^(12 + 0) = 4096 bytes
-#define NVME_CC_AMS_RR         (0U << 11) // Round Robin
-#define NVME_CC_SHN_NONE       (0U << 14)
-#define NVME_CC_IOSQES_64      (6U << 16) // 2^6 = 64 bytes per SQ entry
-#define NVME_CC_IOCQES_16      (4U << 20) // 2^4 = 16 bytes per CQ entry
+// ---------------------------------------------------------------------------
+// Tunable bounded-polling limits (iterations of a CPU pause, no timer needed).
+// A pause is roughly 10-140 cycles depending on the CPU: tune for your boards.
+// ---------------------------------------------------------------------------
+#define NVME_SPINS_PER_TO_UNIT  20000000ULL   // per CAP.TO unit (500 ms)
+#define NVME_CMD_SPINS          200000000ULL  // per admin/I-O command
+#define NVME_SHUTDOWN_SPINS     200000000ULL
 
-// Controller Status (CSTS) register bits
-#define NVME_CSTS_RDY          (1U << 0)
-#define NVME_CSTS_CFS          (1U << 1)  // Controller Fatal Status
+// ---------------------------------------------------------------------------
+// Caller-provided DMA memory.
+// ONE physically contiguous, 4 KiB-aligned region of NVME_DMA_PAGES pages,
+// described by both its virtual and physical address. Layout (page index):
+//   0 Admin SQ | 1 Admin CQ | 2 I/O SQ | 3 I/O CQ | 4 PRP list | 5 Scratch
+// Scratch holds Identify data during init and is the bounce page afterwards.
+// The memory must be mapped so device DMA is coherent with CPU accesses
+// (normal write-back on x86; uncached or cache-maintained on other arches).
+// ---------------------------------------------------------------------------
+#define NVME_DMA_PAGES       6U
+#define NVME_DMA_SIZE        (NVME_DMA_PAGES * NVME_PAGE_SIZE)
 
-// Admin Opcodes
-#define NVME_ADMIN_CREATE_IOSQ 0x01
-#define NVME_ADMIN_CREATE_IOCQ 0x05
-#define NVME_ADMIN_IDENTIFY    0x06
+typedef struct {
+    void          *virt;   // 4 KiB-aligned
+    kernek_uint64  phys;   // 4 KiB-aligned
+} nvme_dma_t;
 
-// NVM I/O Opcodes
-#define NVME_CMD_WRITE         0x01
-#define NVME_CMD_READ          0x02
-
-// Virtual-to-Physical address translation callback
+// Virtual-to-physical translation callback. Return 0 on failure.
+// It is called per page of the caller's I/O buffers, so buffers need not be
+// physically contiguous.
 typedef kernek_uint64 (*nvme_virt_to_phys_fn)(void *virt_addr);
 
-// NVMe Controller MMIO Registers (BAR0)
-typedef volatile struct {
-    kernek_uint64 cap;     // 0x00: Controller Capabilities
-    kernek_uint32 vs;      // 0x08: Version
-    kernek_uint32 intms;   // 0x0C: Interrupt Mask Set
-    kernek_uint32 intmc;   // 0x10: Interrupt Mask Clear
-    kernek_uint32 cc;      // 0x14: Controller Configuration
-    kernek_uint32 rsv0;    // 0x18: Reserved
-    kernek_uint32 csts;    // 0x1C: Controller Status
-    kernek_uint32 nssr;    // 0x20: NVM Subsystem Reset
-    kernek_uint32 aqa;     // 0x24: Admin Queue Attributes
-    kernek_uint64 asq;     // 0x28: Admin Submission Queue Base Address
-    kernek_uint64 acq;     // 0x30: Admin Completion Queue Base Address
-} __attribute__((packed)) nvme_regs_t;
-
-// Submission Queue Entry (64 bytes)
+// ---------------------------------------------------------------------------
+// Device context (allocate it statically; the driver never allocates).
+// ---------------------------------------------------------------------------
 typedef struct {
-    kernek_uint8  opcode;
-    kernek_uint8  flags;
-    kernek_uint16 cid;     // Command Identifier
-    kernek_uint32 nsid;    // Namespace ID
-    kernek_uint64 rsv0;
-    kernek_uint64 mptr;    // Metadata Pointer
-    kernek_uint64 prp1;    // Physical Region Page 1
-    kernek_uint64 prp2;    // Physical Region Page 2
-    kernek_uint32 cdw10;
-    kernek_uint32 cdw11;
-    kernek_uint32 cdw12;
-    kernek_uint32 cdw13;
-    kernek_uint32 cdw14;
-    kernek_uint32 cdw15;
-} __attribute__((packed)) nvme_sq_entry_t;
+    volatile kernek_uint8 *bar;          // BAR0 (mapped uncached)
+    nvme_virt_to_phys_fn   virt_to_phys;
+    nvme_dma_t             dma;
+    kernek_uint32          db_stride;    // doorbell stride in bytes
+    kernek_uint64          ready_spins;  // CSTS.RDY wait limit (from CAP.TO)
+    nvme_queue_t           admin_q;
+    nvme_queue_t           io_q;
 
-// Completion Queue Entry (16 bytes)
-typedef struct {
-    kernek_uint32 dw0;     // Command-specific result
-    kernek_uint32 rsv0;
-    kernek_uint16 sq_head; // SQ Head Pointer
-    kernek_uint16 sq_id;   // SQ Identifier
-    kernek_uint16 cid;     // Command Identifier
-    kernek_uint16 status;  // Status Field (bit 0 = Phase Tag, bits 1..15 = Status)
-} __attribute__((packed)) nvme_cq_entry_t;
-
-// Queue pair state
-typedef struct {
-    nvme_sq_entry_t        *sq;
-    nvme_cq_entry_t        *cq;
-    volatile kernek_uint32 *sq_doorbell;
-    volatile kernek_uint32 *cq_doorbell;
-    kernek_uint16           depth;
-    kernek_uint16           sq_tail;
-    kernek_uint16           cq_head;
-    kernek_uint8            cq_phase;
-    kernek_uint16           next_cid;
-} nvme_queue_t;
-
-// NVMe Controller device context
-typedef struct {
-    nvme_regs_t          *regs;
-    kernek_uint32         db_stride; // Doorbell stride in bytes
-    nvme_queue_t          admin_q;
-    nvme_queue_t          io_q;
-    kernek_uint32         nsid;      // Active Namespace ID (usually 1)
-    nvme_virt_to_phys_fn  virt_to_phys;
+    kernek_uint32          nsid;         // active namespace (1)
+    kernek_uint64          ns_blocks;    // namespace size in device blocks
+    kernek_uint32          block_size;   // device block size in bytes (512..4096)
+    kernek_uint32          block_shift;  // log2(block_size)
+    kernek_uint32          max_xfer;     // max bytes per command (MDTS, <= 2 MiB)
+    kernek_uint8           initialized;
 } nvme_dev_t;
 
-// Public driver API
-// dma_mem_virt must be at least 20KB (5 pages) physically contiguous and 4KB-aligned
-kernek_int32 nvme_init(nvme_dev_t *dev, nvme_regs_t *bar0_regs, void *dma_mem_virt, kernek_uint64 dma_mem_phys, nvme_virt_to_phys_fn v2p_fn);
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+// Reset the controller, set up admin + I/O queues, identify namespace 1.
+// bar0 must be the mapped (uncached) BAR0 base. PCI bus mastering and memory
+// space must already be enabled by the caller.
+kernek_int32 nvme_init(nvme_dev_t *dev, void *bar0, const nvme_dma_t *dma,
+                       nvme_virt_to_phys_fn v2p);
+
+// Flush and request a normal shutdown (CC.SHN). The device must be
+// re-initialised with nvme_init() before further use.
+kernek_int32 nvme_shutdown(nvme_dev_t *dev);
+
+// ---------------------------------------------------------------------------
+// Block I/O - 512-byte sectors, drop-in for filesystem callbacks
+// (return 0 on success, negative NVME_ERR_* on failure).
+// Buffers must be 4-byte aligned. Works on 512 B, 1 KiB, 2 KiB and 4 KiB
+// native devices (sub-block accesses use a bounce page).
+// ---------------------------------------------------------------------------
 kernek_int32 nvme_read_sectors(void *dev_ctx, kernek_uint64 lba, kernek_uint32 count, void *buffer);
 kernek_int32 nvme_write_sectors(void *dev_ctx, kernek_uint64 lba, kernek_uint32 count, const void *buffer);
+kernek_int32 nvme_flush(void *dev_ctx);
 
-#endif
+// Total size in 512-byte sectors (0 if not initialised).
+kernek_uint64 nvme_sector_count(const nvme_dev_t *dev);
+
+#endif // NVME_H
