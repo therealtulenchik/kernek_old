@@ -15,4 +15,7 @@ typedef uint16_t kernek_uint16;
 typedef uint32_t kernek_uint32;
 typedef uint64_t kernek_uint64;
 
+// String
+typedef char *kernek_string;
+
 #endif
