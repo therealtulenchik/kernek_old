@@ -1,5 +1,5 @@
-#ifndef KERNEK_MM_H
-#define KERNEK_MM_H
+#ifndef KERNEK_PAGE_SIZE_H
+#define KERNEK_PAGE_SIZE_H
 
 // Fallback page size 1KB
 #define FALLBACK_PAGE_SIZE 1024
