@@ -1,112 +1,113 @@
-// WRITTEN BY AI!!!
-
+/*
+ * fat32.h - public API of the read-only FAT32 driver.
+ *
+ * Design rules:
+ *   - freestanding: no libc, only <kernek_types.h>
+ *   - no dynamic allocation: the caller hands one work buffer to
+ *     fat32_mount() and it is used for every later call
+ *   - NOT thread-safe / re-entrant: all calls on one fat32_fs_t share the
+ *     same work buffer, so serialize them (or use one fs object per thread)
+ *
+ * Typical use:
+ *
+ *     static kernek_uint8 work[8192];            // >= bytes_per_cluster
+ *     fat32_fs_t fs;
+ *     fat32_file_info_t f;
+ *     kernek_uint32 got;
+ *
+ *     fat32_mount(&fs, disk, my_read, part_lba, work, sizeof(work));
+ *     fat32_open_path(&fs, "/EFI/BOOT/kernek.elf", &f);
+ *     fat32_read_file(&fs, &f, 0, dst, f.size, &got);
+ */
 #ifndef FAT32_H
 #define FAT32_H
 
 #include <kernek_types.h>
+#include "fat32_defs.h"
 
-#define FAT32_MAX_FILENAME 256
-#define FAT32_EOC          0x0FFFFFF8 // End of Clusterchain
+/*
+ * Block device callback: read `count` sectors starting at `lba` into
+ * `buffer`. Must return 0 on success. The sector size used by the device
+ * must match the FAT32 volume's bytes_per_sector (usually 512).
+ */
+typedef kernek_int32 (*fat32_read_sectors_fn)(void *dev_ctx, kernek_uint64 lba,
+                                              kernek_uint32 count, void *buffer);
 
-// File and directory attributes
-#define FAT32_ATTR_READ_ONLY 0x01
-#define FAT32_ATTR_HIDDEN    0x02
-#define FAT32_ATTR_SYSTEM    0x04
-#define FAT32_ATTR_VOLUME_ID 0x08
-#define FAT32_ATTR_DIRECTORY 0x10
-#define FAT32_ATTR_ARCHIVE   0x20
-#define FAT32_ATTR_LFN       0x0F
-
-// Sector read callback function (must return 0 on success)
-typedef kernek_int32 (*fat32_read_sectors_fn)(void *dev_ctx, kernek_uint64 lba, kernek_uint32 count, void *buffer);
-
-// BIOS Parameter Block (FAT32 Boot Sector)
+/* Mounted volume. Filled by fat32_mount(); treat as opaque afterwards. */
 typedef struct {
-    kernek_uint8  jmp_boot[3];
-    kernek_uint8  oem_name[8];
-    kernek_uint16 bytes_per_sector;
-    kernek_uint8  sectors_per_cluster;
-    kernek_uint16 reserved_sector_count;
-    kernek_uint8  num_fats;
-    kernek_uint16 root_entry_count;     // 0 for FAT32
-    kernek_uint16 total_sectors_16;     // 0 for FAT32
-    kernek_uint8  media;
-    kernek_uint16 fat_size_16;          // 0 for FAT32
-    kernek_uint16 sectors_per_track;
-    kernek_uint16 num_heads;
-    kernek_uint32 hidden_sectors;
-    kernek_uint32 total_sectors_32;
-
-    // Extended FAT32 header
-    kernek_uint32 fat_size_32;
-    kernek_uint16 ext_flags;
-    kernek_uint16 fs_version;
-    kernek_uint32 root_cluster;
-    kernek_uint16 fs_info;
-    kernek_uint16 backup_boot_sector;
-    kernek_uint8  reserved[12];
-    kernek_uint8  drive_number;
-    kernek_uint8  reserved1;
-    kernek_uint8  boot_signature;
-    kernek_uint32 volume_id;
-    kernek_uint8  volume_label[11];
-    kernek_uint8  fs_type[8];
-} __attribute__((packed)) fat32_bpb_t;
-
-// Standard 8.3 directory entry (32 bytes)
-typedef struct {
-    kernek_uint8  name[11];
-    kernek_uint8  attr;
-    kernek_uint8  nt_res;
-    kernek_uint8  crt_time_tenth;
-    kernek_uint16 crt_time;
-    kernek_uint16 crt_date;
-    kernek_uint16 lst_acc_date;
-    kernek_uint16 fst_clus_hi;
-    kernek_uint16 wrt_time;
-    kernek_uint16 wrt_date;
-    kernek_uint16 fst_clus_lo;
-    kernek_uint32 file_size;
-} __attribute__((packed)) fat32_dir_entry_t;
-
-// Long File Name (LFN) directory entry (32 bytes)
-typedef struct {
-    kernek_uint8  order;
-    kernek_uint16 name1[5];
-    kernek_uint8  attr;
-    kernek_uint8  type;
-    kernek_uint8  checksum;
-    kernek_uint16 name2[6];
-    kernek_uint16 fst_clus_lo;
-    kernek_uint16 name3[2];
-} __attribute__((packed)) fat32_lfn_entry_t;
-
-// Mounted FAT32 filesystem context
-typedef struct {
-    void *dev_ctx;
+    void                 *dev_ctx;
     fat32_read_sectors_fn read_sectors;
-    kernek_uint64 partition_lba;
 
-    kernek_uint32 bytes_per_sector;
-    kernek_uint32 sectors_per_cluster;
-    kernek_uint32 bytes_per_cluster;
-    kernek_uint64 fat_start_lba;
-    kernek_uint64 data_start_lba;
-    kernek_uint32 root_cluster;
+    void                 *work_buf;        /* caller-provided, >= 1 cluster   */
+    kernek_uint32         work_buf_size;
+
+    kernek_uint32         bytes_per_sector;
+    kernek_uint32         sectors_per_cluster;
+    kernek_uint32         bytes_per_cluster;
+    kernek_uint32         cluster_count;   /* number of data clusters         */
+    kernek_uint32         root_cluster;
+
+    kernek_uint64         fat_start_lba;   /* absolute LBA of FAT #1          */
+    kernek_uint64         data_start_lba;  /* absolute LBA of cluster 2       */
 } fat32_fs_t;
 
-// Opened file or directory descriptor
+/* One directory entry / opened file. */
 typedef struct {
-    char          name[FAT32_MAX_FILENAME];
-    kernek_uint32 first_cluster;
-    kernek_uint32 size;
-    kernek_uint8  attr;
+    char          name[FAT32_MAX_FILENAME];       /* long name if present     */
+    char          short_name[FAT32_SHORT_NAME_BUF]; /* "NAME.EXT"             */
+    kernek_uint32 first_cluster;                  /* 0 for empty files        */
+    kernek_uint32 size;                           /* bytes (0 for directories)*/
+    kernek_uint8  attr;                           /* FAT32_ATTR_* flags       */
 } fat32_file_info_t;
 
-// Public driver functions
-kernek_int32 fat32_mount(fat32_fs_t *fs, void *dev_ctx, fat32_read_sectors_fn read_fn, kernek_uint64 partition_lba, void *sector_buf);
-kernek_int32 fat32_find_in_dir(fat32_fs_t *fs, kernek_uint32 dir_cluster, const char *target_name, fat32_file_info_t *out_info, void *cluster_buf);
-kernek_int32 fat32_open_path(fat32_fs_t *fs, const char *path, fat32_file_info_t *out_info, void *cluster_buf);
-kernek_int32 fat32_read_file(fat32_fs_t *fs, const fat32_file_info_t *file, void *out_buffer, kernek_uint32 max_bytes, void *cluster_buf);
+/*
+ * Directory iteration callback. Called once per visible entry (volume labels,
+ * deleted entries and raw LFN entries are skipped). Return FAT32_ITER_CONTINUE
+ * or FAT32_ITER_STOP.
+ *
+ * WARNING: the callback runs while the driver is using the work buffer. It
+ * must NOT call any fat32_* function on the same fs. Copy the entry out and
+ * use it after fat32_dir_foreach() returns.
+ */
+typedef kernek_int32 (*fat32_dir_visit_fn)(const fat32_file_info_t *entry, void *ctx);
 
-#endif
+/*
+ * Mount the FAT32 volume that starts at `partition_lba`.
+ * `work_buf` must be at least max(device sector size, bytes_per_cluster)
+ * bytes; the driver keeps the pointer. Returns FAT32_OK or a FAT32_ERR_*.
+ */
+kernek_int32 fat32_mount(fat32_fs_t *fs, void *dev_ctx,
+                         fat32_read_sectors_fn read_fn,
+                         kernek_uint64 partition_lba,
+                         void *work_buf, kernek_uint32 work_buf_size);
+
+/* Call `visit` for each entry of the directory starting at `dir_cluster`. */
+kernek_int32 fat32_dir_foreach(fat32_fs_t *fs, kernek_uint32 dir_cluster,
+                               fat32_dir_visit_fn visit, void *ctx);
+
+/*
+ * Find `name` (case-insensitive; matches the long name or the 8.3 name) in
+ * one directory. `out` may be 0 for a pure existence check.
+ * Returns FAT32_OK or FAT32_ERR_NOT_FOUND / other error.
+ */
+kernek_int32 fat32_dir_find(fat32_fs_t *fs, kernek_uint32 dir_cluster,
+                            const char *name, fat32_file_info_t *out);
+
+/*
+ * Resolve an absolute path such as "/EFI/BOOT/kernek.elf". "/" yields the
+ * root directory. `out` contents are unspecified on error.
+ */
+kernek_int32 fat32_open_path(fat32_fs_t *fs, const char *path,
+                             fat32_file_info_t *out);
+
+/*
+ * Read up to `length` bytes starting at byte `offset` of the file.
+ * The number of bytes actually copied is stored in *bytes_read (0 at or past
+ * EOF). On error *bytes_read still reports how much was copied before it.
+ */
+kernek_int32 fat32_read_file(fat32_fs_t *fs, const fat32_file_info_t *file,
+                             kernek_uint32 offset,
+                             void *out_buffer, kernek_uint32 length,
+                             kernek_uint32 *bytes_read);
+
+#endif /* FAT32_H */
