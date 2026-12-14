@@ -3,4 +3,4 @@ This is old version of Kernek it written in C
 
 Now it rewritten in Rust
 
-New Kernek [Kernek](https://github.com/therealtulenchik/kernek)
+New [Kernek](https://github.com/therealtulenchik/kernek)
