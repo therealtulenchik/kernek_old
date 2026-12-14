@@ -1,5 +1,5 @@
-<h3 align="center">C version of Kernek (Unsuported)</h3>
+<h3 align="center">Old version of Kernek (Unsuported)</h3>
 
-This is old version of Kernek it written in C and no longer maintained
+This is old version of Kernek and it no longer maintained
 
-Now it rewritten in Rust
+It moved to https://github.com/therealtulenchik/kernek
